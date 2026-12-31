@@ -17,6 +17,15 @@ constexpr uint8_t kSensorPin = 20;
 // If your module outputs LOW on detection, change this to LOW.
 constexpr uint8_t kSensorActiveLevel = HIGH;
 
+// Built-in blue LED on the ESP32-C3 Super Mini is on GPIO8, active LOW.
+constexpr uint8_t kLedPin = 8;
+constexpr uint8_t kLedActiveLevel = LOW;
+
+// The light turns on with motion and turns off after 5 minutes without motion.
+// Every new motion signal restarts the 5-minute hold time.
+constexpr uint32_t kLightHoldMs = 5UL * 60UL * 1000UL;
+constexpr uint32_t kLightHoldSeconds = kLightHoldMs / 1000UL;
+
 constexpr uint32_t kSampleIntervalMs = 200;
 constexpr uint32_t kSerialHeartbeatMs = 1000;
 constexpr uint32_t kSerialBaud = 115200;
@@ -45,8 +54,15 @@ struct SensorState {
   uint32_t lastChangeMs;
 };
 
+struct LightState {
+  bool on;
+  uint32_t turnedOnMs;    // when the light last changed off -> on
+  uint32_t lastMotionMs;  // last sample with motion; hold time counts from here
+};
+
 WebServer g_server(80);
 SensorState g_sensor = {false, LOW, 0, 0};
+LightState g_light = {false, 0, 0};
 uint32_t g_lastHeartbeatMs = 0;
 uint32_t g_lastApStatusMs = 0;
 int g_txQuarterDbm = 0;
@@ -76,6 +92,8 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     --muted: #94a7c8;
     --idle: #38bdf8;
     --active: #fb923c;
+    --lamp: #fde047;
+    --lamp-deep: #f59e0b;
     --ok: #34d399;
     --error: #f87171;
   }
@@ -146,10 +164,66 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
   }
   .hint {
     min-height: 44px;
-    margin: 12px 0 22px;
+    margin: 12px 0 18px;
     color: var(--muted);
     font-size: 15px;
     line-height: 1.45;
+  }
+  .lamp-panel {
+    display: flex;
+    align-items: center;
+    gap: 22px;
+    margin-bottom: 16px;
+    padding: 18px 20px;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 20px;
+    background: rgba(255, 255, 255, 0.035);
+    transition: border-color 0.25s ease, background 0.25s ease;
+  }
+  body.light-on .lamp-panel {
+    border-color: rgba(253, 224, 71, 0.38);
+    background: rgba(253, 224, 71, 0.07);
+  }
+  .lamp-dot {
+    flex: 0 0 auto;
+    width: 96px;
+    height: 96px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #475569, #1e293b 70%);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+    transition: background 0.25s ease, box-shadow 0.25s ease, transform 0.25s ease;
+  }
+  body.light-on .lamp-dot {
+    background: radial-gradient(circle at 35% 30%, #fff7c2 0%, var(--lamp) 36%, var(--lamp-deep) 100%);
+    box-shadow: 0 0 0 10px rgba(253, 224, 71, 0.13), 0 0 46px rgba(253, 224, 71, 0.75), inset 0 0 18px rgba(255, 255, 255, 0.55);
+    transform: scale(1.03);
+  }
+  .lamp-info {
+    min-width: 0;
+  }
+  .lamp-title {
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .lamp-status {
+    margin: 4px 0 6px;
+    font-size: clamp(20px, 4.5vw, 25px);
+    line-height: 1.15;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+    transition: color 0.25s ease;
+  }
+  body.light-on .lamp-status {
+    color: var(--lamp);
+  }
+  .lamp-timer {
+    color: var(--muted);
+    font-size: 14px;
+    line-height: 1.55;
+    font-variant-numeric: tabular-nums;
   }
   .grid {
     display: grid;
@@ -204,6 +278,8 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     .card { padding: 22px 18px; border-radius: 20px; }
     .grid { grid-template-columns: 1fr; }
     .dot { width: 46px; height: 46px; }
+    .lamp-panel { gap: 16px; padding: 16px; }
+    .lamp-dot { width: 84px; height: 84px; }
   }
 </style>
 </head>
@@ -215,6 +291,15 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     <div id="status" class="status" role="status" aria-live="polite">Подключение…</div>
   </div>
   <p id="hint" class="hint">Ожидание данных от платы.</p>
+  <div class="lamp-panel">
+    <div class="lamp-dot" aria-hidden="true"></div>
+    <div class="lamp-info">
+      <div class="lamp-title">Свет • синий светодиод платы (GPIO8)</div>
+      <div id="lamp-status" class="lamp-status" role="status" aria-live="polite">СВЕТ ВЫКЛЮЧЕН</div>
+      <div id="lamp-timer" class="lamp-timer">С момента включения: —</div>
+      <div id="lamp-remaining" class="lamp-timer">До выключения: —</div>
+    </div>
+  </div>
   <div class="grid">
     <div class="metric">
       <div class="label">Выход датчика (GPIO20)</div>
@@ -223,6 +308,14 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
     <div class="metric">
       <div class="label">Последнее изменение</div>
       <div id="age" class="value">—</div>
+    </div>
+    <div class="metric">
+      <div class="label">Свет с момента включения</div>
+      <div id="light-on" class="value">—</div>
+    </div>
+    <div class="metric">
+      <div class="label">До выключения света</div>
+      <div id="light-left" class="value">—</div>
     </div>
     <div class="metric">
       <div class="label">Время работы платы</div>
@@ -245,8 +338,13 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
   const ui = {
     status: document.getElementById('status'),
     hint: document.getElementById('hint'),
+    lampStatus: document.getElementById('lamp-status'),
+    lampTimer: document.getElementById('lamp-timer'),
+    lampRemaining: document.getElementById('lamp-remaining'),
     raw: document.getElementById('raw'),
     age: document.getElementById('age'),
+    lightOn: document.getElementById('light-on'),
+    lightLeft: document.getElementById('light-left'),
     uptime: document.getElementById('uptime'),
     connDot: document.getElementById('conn-dot'),
     connText: document.getElementById('conn-text')
@@ -255,16 +353,24 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
   let inFlight = false;
   let failures = 0;
 
-  function formatDuration(ms) {
-    const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-    const days = Math.floor(totalSeconds / 86400);
-    const hours = Math.floor((totalSeconds % 86400) / 3600);
-    const minutes = Math.floor((totalSeconds % 3600) / 60);
-    const seconds = totalSeconds % 60;
+  function formatSeconds(totalSeconds) {
+    const safe = Math.max(0, totalSeconds);
+    const days = Math.floor(safe / 86400);
+    const hours = Math.floor((safe % 86400) / 3600);
+    const minutes = Math.floor((safe % 3600) / 60);
+    const seconds = safe % 60;
     if (days > 0) return days + ' д ' + hours + ' ч ' + minutes + ' мин';
     if (hours > 0) return hours + ' ч ' + minutes + ' мин';
     if (minutes > 0) return minutes + ' мин ' + seconds + ' с';
     return seconds + ' с';
+  }
+
+  function formatDuration(ms) {
+    return formatSeconds(Math.floor(Math.max(0, ms) / 1000));
+  }
+
+  function formatRemaining(ms) {
+    return formatSeconds(Math.ceil(Math.max(0, ms) / 1000));
   }
 
   function formatAge(ms) {
@@ -274,11 +380,16 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
   }
 
   function showOffline() {
-    document.body.classList.remove('has-data', 'active');
+    document.body.classList.remove('has-data', 'active', 'light-on');
     ui.status.textContent = 'НЕТ СВЯЗИ С ПЛАТОЙ';
     ui.hint.textContent = 'Плата не отвечает. Проверьте подключение к точке доступа Wi-Fi и адрес 192.168.4.1.';
+    ui.lampStatus.textContent = 'НЕТ ДАННЫХ';
+    ui.lampTimer.textContent = 'С момента включения: —';
+    ui.lampRemaining.textContent = 'До выключения: —';
     ui.raw.textContent = '—';
     ui.age.textContent = '—';
+    ui.lightOn.textContent = '—';
+    ui.lightLeft.textContent = '—';
     ui.uptime.textContent = '—';
     ui.connDot.classList.remove('online');
     ui.connDot.classList.add('offline');
@@ -287,15 +398,31 @@ const char kIndexHtml[] PROGMEM = R"rawliteral(<!DOCTYPE html>
 
   function render(state) {
     const active = Boolean(state.presence);
+    const lightOn = Boolean(state.light);
+    const lightElapsed = lightOn ? (Number(state.light_elapsed_ms) || 0) : 0;
+    const holdRemaining = lightOn ? (Number(state.hold_remaining_ms) || 0) : 0;
+
     document.body.classList.add('has-data');
     document.body.classList.toggle('active', active);
+    document.body.classList.toggle('light-on', lightOn);
 
     ui.status.textContent = active ? 'ДВИЖЕНИЕ ОБНАРУЖЕНО' : 'ДВИЖЕНИЯ НЕТ';
     ui.hint.textContent = active
       ? 'Датчик фиксирует движение в зоне обнаружения.'
-      : 'Датчик не обнаруживает движение.';
+      : (lightOn
+        ? 'Движения нет. Свет продолжает гореть, таймер бездействия идёт.'
+        : 'Датчик не обнаруживает движение.');
+
+    ui.lampStatus.textContent = lightOn ? 'СВЕТ ВКЛЮЧЁН' : 'СВЕТ ВЫКЛЮЧЕН';
+    ui.lampTimer.textContent = 'С момента включения: ' + formatDuration(lightElapsed);
+    ui.lampRemaining.textContent = lightOn
+      ? 'До выключения: ' + formatRemaining(holdRemaining)
+      : 'До выключения: —';
+
     ui.raw.textContent = state.raw ? 'HIGH (1)' : 'LOW (0)';
     ui.age.textContent = formatAge(Number(state.last_change_age_ms) || 0);
+    ui.lightOn.textContent = formatDuration(lightElapsed);
+    ui.lightLeft.textContent = lightOn ? formatRemaining(holdRemaining) : '—';
     ui.uptime.textContent = formatDuration(Number(state.uptime_ms) || 0);
 
     ui.connDot.classList.remove('offline');
@@ -440,6 +567,31 @@ void logState(const char* tag, uint32_t nowMs) {
   logLine(nowMs, line);
 }
 
+void logStatus(uint32_t nowMs) {
+  const uint32_t lightOnForMs = g_light.on ? (nowMs - g_light.turnedOnMs) : 0;
+  uint32_t holdLeftMs = 0;
+  if (g_light.on) {
+    const uint32_t sinceMotionMs = nowMs - g_light.lastMotionMs;
+    holdLeftMs = sinceMotionMs < kLightHoldMs ? (kLightHoldMs - sinceMotionMs) : 0;
+  }
+
+  char line[192];
+  snprintf(line, sizeof(line),
+           "STATUS: %s | GPIO%u=%s | light=%s | on_for=%lu.%03lus | "
+           "off_in=%lu.%03lus | uptime=%lu.%03lus",
+           g_sensor.presence ? "MOTION DETECTED" : "NO MOTION",
+           static_cast<unsigned>(kSensorPin),
+           g_sensor.rawLevel == HIGH ? "HIGH" : "LOW",
+           g_light.on ? "ON" : "OFF",
+           static_cast<unsigned long>(lightOnForMs / 1000UL),
+           static_cast<unsigned long>(lightOnForMs % 1000UL),
+           static_cast<unsigned long>(holdLeftMs / 1000UL),
+           static_cast<unsigned long>(holdLeftMs % 1000UL),
+           static_cast<unsigned long>(nowMs / 1000UL),
+           static_cast<unsigned long>(nowMs % 1000UL));
+  logLine(nowMs, line);
+}
+
 // -----------------------------------------------------------------------------
 // Sensor
 // -----------------------------------------------------------------------------
@@ -452,15 +604,77 @@ void initializeSensor(uint32_t nowMs) {
   logState("INITIAL", nowMs);
 }
 
+void updateLight(uint32_t nowMs, bool motionStarted);
+
 void sampleSensor(uint32_t nowMs) {
   g_sensor.rawLevel = static_cast<uint8_t>(digitalRead(kSensorPin));
   g_sensor.lastSampleMs = nowMs;
 
   const bool presence = (g_sensor.rawLevel == kSensorActiveLevel);
+  bool motionStarted = false;
   if (presence != g_sensor.presence) {
     g_sensor.presence = presence;
     g_sensor.lastChangeMs = nowMs;
     logState("CHANGE", nowMs);
+    motionStarted = presence;
+  }
+  updateLight(nowMs, motionStarted);
+}
+
+void initializeLight(uint32_t nowMs) {
+  g_light.on = false;
+  g_light.turnedOnMs = 0;
+  g_light.lastMotionMs = 0;
+  digitalWrite(kLedPin, !kLedActiveLevel);
+
+  if (g_sensor.presence) {
+    g_light.on = true;
+    g_light.turnedOnMs = nowMs;
+    g_light.lastMotionMs = nowMs;
+    digitalWrite(kLedPin, kLedActiveLevel);
+    char line[128];
+    snprintf(line, sizeof(line),
+             "LIGHT ON: sensor active at startup, hold timer %lu s",
+             static_cast<unsigned long>(kLightHoldSeconds));
+    logLine(nowMs, line);
+  } else {
+    logLine(nowMs, "LIGHT OFF: waiting for motion");
+  }
+}
+
+// Called after every sensor sample. While the sensor output is active the hold
+// timer is restarted, so the light turns off only after kLightHoldMs of no
+// motion. The "since light on" timer starts on the off -> on transition and is
+// cleared when the light turns off.
+void updateLight(uint32_t nowMs, bool motionStarted) {
+  if (g_sensor.presence) {
+    g_light.lastMotionMs = nowMs;
+    if (!g_light.on) {
+      g_light.on = true;
+      g_light.turnedOnMs = nowMs;
+      digitalWrite(kLedPin, kLedActiveLevel);
+      char line[128];
+      snprintf(line, sizeof(line),
+               "LIGHT ON: motion detected, hold timer %lu s",
+               static_cast<unsigned long>(kLightHoldSeconds));
+      logLine(nowMs, line);
+    } else if (motionStarted) {
+      char line[128];
+      snprintf(line, sizeof(line),
+               "HOLD RESET: new motion, off in %lu s",
+               static_cast<unsigned long>(kLightHoldSeconds));
+      logLine(nowMs, line);
+    }
+  } else if (g_light.on && (nowMs - g_light.lastMotionMs >= kLightHoldMs)) {
+    g_light.on = false;
+    g_light.turnedOnMs = 0;
+    g_light.lastMotionMs = 0;
+    digitalWrite(kLedPin, !kLedActiveLevel);
+    char line[128];
+    snprintf(line, sizeof(line),
+             "LIGHT OFF: %lu s without motion, timer reset",
+             static_cast<unsigned long>(kLightHoldSeconds));
+    logLine(nowMs, line);
   }
 }
 
@@ -475,15 +689,28 @@ void handleRoot() {
 
 void handleState() {
   const uint32_t now = millis();
-  char json[160];
+  const uint32_t lightElapsedMs = g_light.on ? (now - g_light.turnedOnMs) : 0;
+  uint32_t holdRemainingMs = 0;
+  if (g_light.on) {
+    const uint32_t sinceMotionMs = now - g_light.lastMotionMs;
+    holdRemainingMs = sinceMotionMs < kLightHoldMs ? (kLightHoldMs - sinceMotionMs) : 0;
+  }
+
+  char json[256];
   snprintf(json, sizeof(json),
            "{\"presence\":%s,\"raw\":%u,\"gpio\":%u,"
-           "\"last_change_age_ms\":%lu,\"uptime_ms\":%lu}",
+           "\"last_change_age_ms\":%lu,\"uptime_ms\":%lu,"
+           "\"light\":%s,\"light_elapsed_ms\":%lu,"
+           "\"hold_remaining_ms\":%lu,\"hold_timeout_ms\":%lu}",
            g_sensor.presence ? "true" : "false",
            static_cast<unsigned>(g_sensor.rawLevel),
            static_cast<unsigned>(kSensorPin),
            static_cast<unsigned long>(now - g_sensor.lastChangeMs),
-           static_cast<unsigned long>(now));
+           static_cast<unsigned long>(now),
+           g_light.on ? "true" : "false",
+           static_cast<unsigned long>(lightElapsedMs),
+           static_cast<unsigned long>(holdRemainingMs),
+           static_cast<unsigned long>(kLightHoldMs));
 
   g_server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
   g_server.send(200, "application/json; charset=utf-8", json);
@@ -516,6 +743,8 @@ void setup() {
   // platformio.ini, so UART0 pins (GPIO20/GPIO21) are not used for logging.
   Serial.begin(kSerialBaud);
   pinMode(kSensorPin, kSensorActiveLevel == HIGH ? INPUT_PULLDOWN : INPUT_PULLUP);
+  pinMode(kLedPin, OUTPUT);
+  digitalWrite(kLedPin, !kLedActiveLevel);
 
   const uint32_t waitStart = millis();
   while (!Serial && (millis() - waitStart) < kSerialWaitMs) {
@@ -539,6 +768,7 @@ void setup() {
   logLine(millis(), line);
 
   initializeSensor(millis());
+  initializeLight(millis());
   g_lastHeartbeatMs = millis();
 
   WiFi.onEvent(onWiFiEvent);
@@ -591,7 +821,7 @@ void loop() {
 
   if (now - g_lastHeartbeatMs >= kSerialHeartbeatMs) {
     g_lastHeartbeatMs = now;
-    logState("STATUS", now);
+    logStatus(now);
   }
 
   if (now - g_lastApStatusMs >= kApStatusIntervalMs) {
